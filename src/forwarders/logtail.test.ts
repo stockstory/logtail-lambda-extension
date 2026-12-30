@@ -72,6 +72,46 @@ describe('test logtail log forwarding', () => {
     expect(listener.logsQueue).toEqual([]);
   });
 
+  test.each([401, 403, 413])('does not retry permanent HTTP %s and retains its records', async (status) => {
+    fetchMock.mockResponse('rejected', { status });
+    const listener = { logsQueue: [log] };
+
+    await expect(logtailLogForwarder(token, ingestionUrl, listener)()).rejects.toMatchObject({
+      message: `Logtail returned HTTP ${status}`,
+      retryable: false,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(listener.logsQueue).toEqual([log]);
+  });
+
+  test.each([408, 429])('retries transient HTTP %s', async (status) => {
+    fetchMock.mockResponseOnce('retry later', { status });
+    fetchMock.mockResponseOnce('ok');
+    const listener = { logsQueue: [log] };
+
+    await logtailLogForwarder(token, ingestionUrl, listener)();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(listener.logsQueue).toEqual([]);
+  });
+
+  test('preserves network diagnostics while redacting the endpoint and bearer token', async () => {
+    const endpoint = 'https://user:password@logs.example.test/?secret=query';
+    fetchMock.mockReject(new Error(`request to ${endpoint} failed: ENOTFOUND; bearer ${token}`));
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const listener = { logsQueue: [log] };
+    try {
+      await expect(logtailLogForwarder(token, endpoint, listener)(Date.now() + 100)).rejects.toThrow('ENOTFOUND');
+      const messages = warning.mock.calls.map(([message]) => String(message)).join(' ');
+      expect(messages).toContain('ENOTFOUND');
+      expect(messages).not.toContain('password');
+      expect(messages).not.toContain('secret=query');
+      expect(messages).not.toContain(token);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   test('forwarder drains records received while a successful send is in flight', async () => {
     const later = { ...log, record: 'terminal summary' };
     const listener = { logsQueue: [log] };

@@ -4,10 +4,11 @@ import { EnvironmentVars } from '~/env';
 import { pollForNextEvent, registerExtension } from '~/aws/api';
 import { startTelemetryHttpListener } from '~/httpListener';
 import { subscribeTelemetry, SubscriptionBody } from '~/aws/subscribe';
-import { logtailLogForwarder } from '~/forwarders/logtail';
+import { logtailLogForwarder, LogForwardingError } from '~/forwarders/logtail';
 import { AbortHandler } from '~/abortHandler';
 
 const SHUTDOWN_BUDGET_MS = 2_000;
+const FINAL_DRAIN_BUDGET_MS = 1_000;
 const DEADLINE_MARGIN_MS = 50;
 
 const toError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
@@ -71,18 +72,22 @@ export const createExtension = (
         if (!Number.isFinite(deadlineMs)) return Promise.reject(new Error('Invalid shutdown deadline'));
         if (stopping) return stopping;
         stopping = (async () => {
+          let failed = false;
           try {
             // Keep accepting and forwarding final telemetry until AWS's shutdown deadline.
             do {
               await forwardLogs(deadlineMs);
             } while (await listener.waitForTelemetry(deadlineMs));
+          } catch (error) {
+            failed = true;
+            throw error;
           } finally {
             const closed = new Promise<void>((resolve) => listener.server.close(() => resolve()));
             listener.server.closeAllConnections();
             await closed;
             try {
               // An already accepted POST may have finished while the server was closing.
-              await forwardLogs(deadlineMs);
+              if (!failed) await forwardLogs(deadlineMs);
             } finally {
               abortHandler.abort();
             }
@@ -94,29 +99,69 @@ export const createExtension = (
       const invoke = async (event: InvokeEvent): Promise<void> => {
         if (!Number.isFinite(event.deadlineMs)) throw new Error('Invalid invocation deadline');
         const deadlineMs = event.deadlineMs - DEADLINE_MARGIN_MS;
-        let completed = false;
-        try {
-          while (!abortHandler.signal.aborted) {
-            await forwardLogs(deadlineMs, abortHandler.signal);
-            if (listener.completedRequestIds.delete(event.requestId)) {
-              completed = true;
-              break;
+        const sending = new AbortController();
+        const waiting = new AbortController();
+        const abort = () => {
+          sending.abort();
+          waiting.abort();
+        };
+        abortHandler.signal.addEventListener('abort', abort, { once: true });
+        if (abortHandler.signal.aborted) abort();
+
+        const warn = (error: Error) =>
+          console.warn(
+            `[${EXTENSION_NAME}] Request ${event.requestId}: retaining ${listener.logsQueue.length} undelivered records: ${error.message}`,
+          );
+        // Observe runtimeDone independently so slow requests and retries cannot hide completion.
+        const forwarding = (async (): Promise<Error | undefined> => {
+          try {
+            while (!waiting.signal.aborted) {
+              await forwardLogs(deadlineMs, sending.signal);
+              if (!(await listener.waitForTelemetry(deadlineMs, waiting.signal))) break;
             }
-            if (!(await listener.waitForTelemetry(deadlineMs, abortHandler.signal))) break;
+          } catch (error) {
+            const failure = toError(error);
+            warn(failure);
+            return failure;
+          }
+          return undefined;
+        })();
+
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const completed = await listener.waitForRuntimeDone(event.requestId, deadlineMs, abortHandler.signal);
+          const drainDeadline = Math.min(deadlineMs, Date.now() + FINAL_DRAIN_BUDGET_MS);
+          // Stop waiting for more telemetry, but allow an in-flight send to finish within the same budget.
+          waiting.abort();
+          drainTimer = setTimeout(() => sending.abort(), Math.max(0, drainDeadline - Date.now()));
+          if (Date.now() >= drainDeadline) sending.abort();
+          const failure = await forwarding;
+          const permanentFailure = failure instanceof LogForwardingError && !failure.retryable;
+          if (completed && !permanentFailure && !sending.signal.aborted) {
+            try {
+              await forwardLogs(drainDeadline, sending.signal);
+            } catch (error) {
+              warn(toError(error));
+            }
+          }
+          if (!completed && !abortHandler.signal.aborted) {
+            console.warn(
+              `[${EXTENSION_NAME}] Runtime completion was not received before the invocation deadline; continuing`,
+            );
           }
         } finally {
+          if (drainTimer !== undefined) clearTimeout(drainTimer);
+          abort();
+          await forwarding;
+          abortHandler.signal.removeEventListener('abort', abort);
           listener.completedRequestIds.clear();
-          // This must settle before the caller can poll /next and allow Lambda to freeze us.
-          try {
-            await forwardLogs(deadlineMs, abortHandler.signal);
-          } finally {
-            if (abortHandler.signal.aborted) {
+          if (abortHandler.signal.aborted) {
+            try {
               await shutdown(Date.now() + SHUTDOWN_BUDGET_MS - DEADLINE_MARGIN_MS);
+            } catch (error) {
+              warn(toError(error));
             }
           }
-        }
-        if (!completed && !abortHandler.signal.aborted) {
-          throw new Error(`Runtime completion was not received before the invocation deadline`);
         }
       };
 

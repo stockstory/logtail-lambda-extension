@@ -8,6 +8,7 @@ export interface TelemetryHttpListener {
   completedRequestIds: Set<string>;
   server: http.Server;
   waitForTelemetry: (deadlineMs: number, signal?: AbortSignal) => Promise<boolean>;
+  waitForRuntimeDone: (requestId: string, deadlineMs: number, signal?: AbortSignal) => Promise<boolean>;
 }
 
 // AWS delivers function logs and runtime completion through this same receiver.
@@ -23,13 +24,13 @@ export const startTelemetryHttpListener = (
         const completedRequestIds = new Set<string>();
         const events = new EventEmitter();
 
-        const waitForTelemetry = (deadlineMs: number, signal?: AbortSignal): Promise<boolean> =>
+        const waitFor = (ready: () => boolean, deadlineMs: number, signal?: AbortSignal): Promise<boolean> =>
           new Promise((notify) => {
             if (signal?.aborted || Date.now() >= deadlineMs) {
               notify(false);
               return;
             }
-            if (logsQueue.length > 0) {
+            if (ready()) {
               notify(true);
               return;
             }
@@ -39,10 +40,12 @@ export const startTelemetryHttpListener = (
               signal?.removeEventListener('abort', aborted);
               notify(received);
             };
-            const receivedTelemetry = () => finish(true);
+            const receivedTelemetry = () => {
+              if (ready()) finish(true);
+            };
             const aborted = () => finish(false);
             const timer = setTimeout(() => finish(false), Math.max(0, deadlineMs - Date.now()));
-            events.once('telemetry', receivedTelemetry);
+            events.on('telemetry', receivedTelemetry);
             signal?.addEventListener('abort', aborted, { once: true });
           });
 
@@ -85,7 +88,14 @@ export const startTelemetryHttpListener = (
 
         server.on('error', reject);
         server.listen(port, address, undefined, () =>
-          resolve({ logsQueue, completedRequestIds, server, waitForTelemetry }),
+          resolve({
+            logsQueue,
+            completedRequestIds,
+            server,
+            waitForTelemetry: (deadlineMs, signal) => waitFor(() => logsQueue.length > 0, deadlineMs, signal),
+            waitForRuntimeDone: (requestId, deadlineMs, signal) =>
+              waitFor(() => completedRequestIds.has(requestId), deadlineMs, signal),
+          }),
         );
       }),
     (error) => new Error(`Failed to start http logging listener: ${error instanceof Error ? error.message : error}`),

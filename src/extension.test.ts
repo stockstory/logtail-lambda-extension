@@ -31,6 +31,9 @@ describe('extension telemetry lifecycle', () => {
   let sendFailed: ReturnType<typeof deferred<void>>;
   let blockedSend: Promise<void> | undefined;
   let failures: number;
+  let failureStatus: number;
+  let stallIngestion: boolean;
+  let abortedRequests: number;
   let accepted: string[];
   let subscribedTypes: string[];
 
@@ -54,6 +57,9 @@ describe('extension telemetry lifecycle', () => {
     sendFailed = deferred<void>();
     blockedSend = undefined;
     failures = 0;
+    failureStatus = 503;
+    stallIngestion = false;
+    abortedRequests = 0;
     accepted = [];
     subscribedTypes = [];
     abortHandler = createAbortHandler(new EventEmitter());
@@ -92,7 +98,15 @@ describe('extension telemetry lifecycle', () => {
         sendStarted.resolve();
         if (failures-- > 0) {
           sendFailed.resolve();
-          return { body: 'unavailable', status: 503 };
+          return { body: 'unavailable', status: failureStatus };
+        }
+        if (stallIngestion) {
+          await new Promise<void>((_resolve, reject) => {
+            req.signal?.addEventListener('abort', () => {
+              abortedRequests++;
+              reject(new Error('request aborted'));
+            });
+          });
         }
         if (blockedSend) await blockedSend;
         accepted.push(body);
@@ -193,6 +207,80 @@ describe('extension telemetry lifecycle', () => {
     expect(messages()).toContain('last log before cancellation');
     expect(listener.logsQueue).toEqual([]);
     expect(listener.server.listening).toBe(false);
+  });
+
+  test('bounds failed ingestion after runtimeDone without failing the invocation', async () => {
+    failures = Number.MAX_SAFE_INTEGER;
+    event.deadlineMs = Date.now() + 2_500;
+    await request('POST', [log('retained after ingestion outage'), runtimeDone('current')]);
+    const started = Date.now();
+
+    const result = await runner();
+
+    expect(E.isRight(result)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(listener.logsQueue.map((entry) => entry.record)).toEqual(['retained after ingestion outage']);
+    expect(abortHandler.signal.aborted).toBe(false);
+    expect(listener.server.listening).toBe(true);
+  }, 8_000);
+
+  test('runtimeDone interrupts an in-flight stalled send within the final drain budget', async () => {
+    stallIngestion = true;
+    event.deadlineMs = Date.now() + 2_500;
+    await request('POST', [log('stalled send')]);
+    const running = runner();
+    await sendStarted.promise;
+    const completedAt = Date.now();
+    await request('POST', [runtimeDone('current')]);
+
+    expect(E.isRight(await running)).toBe(true);
+    expect(Date.now() - completedAt).toBeLessThan(1_500);
+    expect(abortedRequests).toBe(1);
+    expect(listener.logsQueue.map((entry) => entry.record)).toEqual(['stalled send']);
+    expect(abortHandler.signal.aborted).toBe(false);
+  });
+
+  test('does not retry a permanent ingestion error within an invocation', async () => {
+    failures = Number.MAX_SAFE_INTEGER;
+    failureStatus = 401;
+    await request('POST', [log('unauthorized'), runtimeDone('current')]);
+
+    expect(E.isRight(await runner())).toBe(true);
+    expect(fetchMock.mock.calls.filter(([url]) => url === 'https://logs.example.test/')).toHaveLength(1);
+    expect(listener.logsQueue.map((entry) => entry.record)).toEqual(['unauthorized']);
+  });
+
+  test('late runtimeDone warns without failing and a subsequent shutdown still drains', async () => {
+    event.deadlineMs = Date.now() + 150;
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    expect(E.isRight(await runner())).toBe(true);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('Runtime completion was not received'));
+    expect(abortHandler.signal.aborted).toBe(false);
+
+    await request('POST', [runtimeDone('current'), log('late telemetry')]);
+    event = { eventType: 'SHUTDOWN', shutdownReason: 'TIMEOUT', deadlineMs: String(Date.now() + 150) };
+    expect(E.isRight(await runner())).toBe(true);
+    expect(messages()).toEqual(['late telemetry']);
+    expect(listener.server.listening).toBe(false);
+  });
+
+  test('missing runtimeDone retains failed logs and allows the next invocation', async () => {
+    failures = Number.MAX_SAFE_INTEGER;
+    event.deadlineMs = Date.now() + 150;
+    await request('POST', [log('retained until next invocation')]);
+
+    expect(E.isRight(await runner())).toBe(true);
+    expect(listener.logsQueue.map((entry) => entry.record)).toEqual(['retained until next invocation']);
+    expect(abortHandler.signal.aborted).toBe(false);
+
+    failures = 0;
+    if (event.eventType !== 'INVOKE') throw new Error('Expected invocation fixture');
+    event = { ...event, requestId: 'next', deadlineMs: Date.now() + 2_000 };
+    await request('POST', [runtimeDone('current'), runtimeDone('next')]);
+    expect(E.isRight(await runner())).toBe(true);
+    expect(messages()).toEqual(['retained until next invocation']);
+    expect(listener.logsQueue).toEqual([]);
   });
 
   test('reports shutdown delivery failure instead of claiming a successful flush', async () => {
