@@ -65,4 +65,33 @@ describe('test http logs listener', () => {
     expect(response.status).toBe(400);
     expect(listener.logsQueue.length).toBe(0);
   });
+
+  test('accepts mixed platform telemetry and queues all function logs before completion', async () => {
+    const response = await fetch('http://localhost:9324', {
+      method: 'POST',
+      body: JSON.stringify([
+        { type: 'platform.start', time: '2026-12-29T16:00:00Z', record: { requestId: 'test' } },
+        { type: 'platform.runtimeDone', time: '2026-12-29T16:16:06Z', record: { requestId: 'test' } },
+        { type: 'function', time: '2026-12-29T16:16:06Z', record: 'final summary' },
+      ]),
+    });
+    expect(response.status).toBe(200);
+    expect(listener.logsQueue.map((x) => x.record)).toEqual(['final summary']);
+    expect(listener.completedRequestIds.delete('test')).toBe(true);
+  });
+
+  test('returns 400 for invalid JSON without terminating the receiver', async () => {
+    expect((await fetch('http://localhost:9324', { method: 'POST', body: '{invalid' })).status).toBe(400);
+    expect((await fetch('http://localhost:9324', { method: 'GET' })).status).toBe(200);
+  });
+
+  test('reports queued records even when their notification preceded the wait', async () => {
+    await fetch('http://localhost:9324', {
+      method: 'POST',
+      body: JSON.stringify([{ type: 'function', time: '2026-12-29T16:16:06Z', record: 'late record' }]),
+    });
+
+    expect(await listener.waitForTelemetry(Date.now() + 100)).toBe(true);
+    expect(listener.logsQueue.map((entry) => entry.record)).toEqual(['late record']);
+  });
 });

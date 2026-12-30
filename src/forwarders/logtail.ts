@@ -1,6 +1,7 @@
 import fetch from 'node-fetch';
+import { setTimeout as delay } from 'timers/promises';
 import { FunctionLogEvent } from '~/aws/events';
-import { function as F, array as A, either as E } from 'fp-ts';
+import { function as F, either as E } from 'fp-ts';
 import { z } from 'zod';
 
 // @see https://awslabs.github.io/aws-lambda-powertools-typescript/latest/core/logger/#standard-structured-keys
@@ -35,54 +36,60 @@ export const parseMessageWithPowertoolsLogFormat = (message: string): E.Either<E
     }),
   );
 
+const REQUEST_TIMEOUT_MS = 5_000;
+const MAX_RETRY_DELAY_MS = 1_000;
+
 export const logtailLogForwarder =
-  (token: string, ingestionUrl: string, listener: { logsQueue: FunctionLogEvent[] }) => (): Promise<void> => {
-    const logs = listener.logsQueue.splice(0);
-
-    if (logs.length === 0) {
-      return Promise.resolve();
-    }
-
-    return fetch(ingestionUrl, {
-      method: 'POST',
-      body: JSON.stringify(
-        F.pipe(
-          logs,
-          A.map((log) =>
-            F.pipe(
-              log.record,
-              parseMessageWithPowertoolsLogFormat,
-              E.fold(
-                () => ({
-                  dt: log.time,
-                  message: log.record,
-                }),
-                ({ message, ...data }) => ({
-                  dt: log.time,
-                  message,
-                  data,
-                }),
+  (token: string, ingestionUrl: string, listener: { logsQueue: FunctionLogEvent[] }) =>
+  async (deadlineMs = Date.now() + REQUEST_TIMEOUT_MS, signal?: AbortSignal): Promise<void> => {
+    if (!Number.isFinite(deadlineMs)) throw new Error('Invalid log forwarding deadline');
+    let retryDelayMs = 50;
+    while (listener.logsQueue.length > 0) {
+      if (signal?.aborted || Date.now() >= deadlineMs) {
+        throw new Error(`Log forwarding stopped with ${listener.logsQueue.length} undelivered records`);
+      }
+      const logs = listener.logsQueue.splice(0);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      const timer = setTimeout(abort, Math.min(REQUEST_TIMEOUT_MS, Math.max(0, deadlineMs - Date.now())));
+      try {
+        const response = await fetch(ingestionUrl, {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify(
+            logs.map((log) =>
+              F.pipe(
+                log.record,
+                parseMessageWithPowertoolsLogFormat,
+                E.fold(
+                  () => ({ dt: log.time, message: log.record }),
+                  ({ message, ...data }) => ({ dt: log.time, message, data }),
+                ),
               ),
             ),
           ),
-        ),
-      ),
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-    })
-      .then(async (response) => {
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        await response.text();
         if (!response.ok) {
-          throw new Error(await response.text());
+          throw new Error(`Logtail returned HTTP ${response.status}`);
         }
-      })
-      .catch((error) => {
-        console.error(
-          `Error during log forwarding, pushing logs ${logs.length} back onto queue: ${
-            error instanceof Error ? error.message : error
-          }`,
-        );
+        retryDelayMs = 50;
+      } catch {
         listener.logsQueue.unshift(...logs);
-      });
+        if (signal?.aborted || Date.now() >= deadlineMs) {
+          throw new Error(`Log forwarding stopped with ${listener.logsQueue.length} undelivered records`);
+        }
+        console.error(`Log forwarding failed; retrying ${listener.logsQueue.length} queued records`);
+        await delay(Math.min(retryDelayMs, deadlineMs - Date.now()), undefined, { signal });
+        retryDelayMs = Math.min(MAX_RETRY_DELAY_MS, retryDelayMs * 2);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
+    }
   };

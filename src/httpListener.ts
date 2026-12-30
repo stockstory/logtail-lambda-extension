@@ -1,65 +1,92 @@
 import http from 'http';
-import { FunctionLogEvent, functionLogEventSchema } from '~/aws/events';
-import { function as F, taskEither as TE, either as E } from 'fp-ts';
-import { z } from 'zod';
-
-export const arrayLogsSchema = z.array(functionLogEventSchema);
+import EventEmitter from 'events';
+import { FunctionLogEvent, RuntimeDoneEvent, telemetryEventsSchema } from '~/aws/events';
+import { taskEither as TE } from 'fp-ts';
 
 export interface TelemetryHttpListener {
   logsQueue: FunctionLogEvent[];
+  completedRequestIds: Set<string>;
   server: http.Server;
+  waitForTelemetry: (deadlineMs: number, signal?: AbortSignal) => Promise<boolean>;
 }
 
-// HTTP server for the logs subscription
-// AWS Lambda Telemetry API will POST the logs to this server
+// AWS delivers function logs and runtime completion through this same receiver.
 export const startTelemetryHttpListener = (
   EXTENSION_NAME: string,
   address: string,
   port: number,
-): TE.TaskEither<Error, { logsQueue: FunctionLogEvent[]; server: http.Server }> =>
+): TE.TaskEither<Error, TelemetryHttpListener> =>
   TE.tryCatch(
     () =>
       new Promise((resolve, reject) => {
         const logsQueue: FunctionLogEvent[] = [];
+        const completedRequestIds = new Set<string>();
+        const events = new EventEmitter();
+
+        const waitForTelemetry = (deadlineMs: number, signal?: AbortSignal): Promise<boolean> =>
+          new Promise((notify) => {
+            if (signal?.aborted || Date.now() >= deadlineMs) {
+              notify(false);
+              return;
+            }
+            if (logsQueue.length > 0) {
+              notify(true);
+              return;
+            }
+            const finish = (received: boolean) => {
+              clearTimeout(timer);
+              events.removeListener('telemetry', receivedTelemetry);
+              signal?.removeEventListener('abort', aborted);
+              notify(received);
+            };
+            const receivedTelemetry = () => finish(true);
+            const aborted = () => finish(false);
+            const timer = setTimeout(() => finish(false), Math.max(0, deadlineMs - Date.now()));
+            events.once('telemetry', receivedTelemetry);
+            signal?.addEventListener('abort', aborted, { once: true });
+          });
 
         const server = http.createServer((request, response) => {
-          switch (request.method) {
-            // Received some logs, let's parse them and push them onto the queue
-            case 'POST': {
-              let body = '';
-              request.on('data', (data) => (body += data));
-              request.on('end', () => {
-                F.pipe(
-                  JSON.parse(body),
-                  (data) => arrayLogsSchema.safeParse(data),
-                  (parsed) => (parsed.success ? E.right(logsQueue.push(...parsed.data)) : E.left(parsed.error)),
-                  E.fold(
-                    (error) => {
-                      response.writeHead(400);
-                      console.error(`[${EXTENSION_NAME}] Error parsing logs: ${error}`);
-                    },
-                    (count) => {
-                      response.writeHead(200);
-                      console.log(`[${EXTENSION_NAME}] Pushed ${count} logs onto queue, now ${logsQueue.length}`);
-                    },
-                  ),
-                  () => {
-                    response.end();
-                  },
-                );
-              });
-              break;
-            }
-            case 'GET': {
-              response.writeHead(200);
-              response.end();
-              break;
-            }
+          if (request.method === 'GET') {
+            response.writeHead(200).end();
+            return;
           }
+          if (request.method !== 'POST') {
+            response.writeHead(405).end();
+            return;
+          }
+          let body = '';
+          request.setEncoding('utf8');
+          request.on('data', (data: string) => (body += data));
+          request.on('error', () => response.destroy());
+          request.on('end', () => {
+            try {
+              const parsed = telemetryEventsSchema.safeParse(JSON.parse(body) as unknown);
+              if (!parsed.success) {
+                response.writeHead(400).end();
+                console.error(`[${EXTENSION_NAME}] Invalid telemetry payload`);
+                return;
+              }
+              // Queue the entire delivery before making runtimeDone visible to the event loop.
+              logsQueue.push(...parsed.data.filter((event): event is FunctionLogEvent => event.type === 'function'));
+              for (const event of parsed.data.filter(
+                (event): event is RuntimeDoneEvent => event.type === 'platform.runtimeDone',
+              )) {
+                completedRequestIds.add(event.record.requestId);
+              }
+              events.emit('telemetry');
+              response.writeHead(200).end();
+            } catch {
+              response.writeHead(400).end();
+              console.error(`[${EXTENSION_NAME}] Invalid telemetry JSON`);
+            }
+          });
         });
 
         server.on('error', reject);
-        server.listen(port, address, undefined, () => resolve({ logsQueue, server }));
+        server.listen(port, address, undefined, () =>
+          resolve({ logsQueue, completedRequestIds, server, waitForTelemetry }),
+        );
       }),
     (error) => new Error(`Failed to start http logging listener: ${error instanceof Error ? error.message : error}`),
   );

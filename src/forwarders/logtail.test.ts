@@ -1,5 +1,5 @@
 import fetchMock from 'jest-fetch-mock';
-import { Request } from 'node-fetch';
+import type { Request, RequestInit } from 'node-fetch';
 import { either as E } from 'fp-ts';
 import { logtailLogForwarder, parseMessageWithPowertoolsLogFormat } from '~/forwarders/logtail';
 import { FunctionLogEvent } from '~/aws/events';
@@ -27,9 +27,7 @@ describe('test logtail log forwarding', () => {
       logsQueue: [log, log, log],
     };
 
-    const result = await logtailLogForwarder(token, ingestionUrl, listener)();
-
-    expect(E.left(result)).toBeTruthy();
+    await logtailLogForwarder(token, ingestionUrl, listener)();
 
     expect(fetchMock.mock.calls.length).toBe(1);
     expect(fetchMock.mock.calls[0]?.[0]).toEqual(ingestionUrl);
@@ -44,32 +42,72 @@ describe('test logtail log forwarding', () => {
     expect(listener.logsQueue.length).toBe(0);
   });
 
-  test('forwarder should re-queue logs on failure', async () => {
-    fetchMock.mockIf((request: Request) => request.url === ingestionUrl, JSON.stringify({ message: 'bad' }), {
-      status: 500,
-    });
+  test('forwarder rejects and preserves records when delivery exhausts its deadline', async () => {
+    fetchMock.mockResponse('bad', { status: 500 });
+    const listener = { logsQueue: [log, log, log] };
 
-    const listener: { logsQueue: FunctionLogEvent[] } = {
-      logsQueue: [log, log, log],
-    };
-
-    const result = await logtailLogForwarder(token, ingestionUrl, listener)();
-
-    expect(E.left(result)).toBeTruthy();
-
-    expect(fetchMock.mock.calls.length).toBe(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toEqual(ingestionUrl);
-    expect(
-      // eslint-disable-next-line
-      fetchMock.mock.calls[0]?.[1]?.body,
-    ).toEqual(
-      JSON.stringify([
-        { dt: new Date('2022-10-12T00:03:50.000Z'), message: '[INFO] Hello world, I am a function!' },
-        { dt: new Date('2022-10-12T00:03:50.000Z'), message: '[INFO] Hello world, I am a function!' },
-        { dt: new Date('2022-10-12T00:03:50.000Z'), message: '[INFO] Hello world, I am a function!' },
-      ]),
+    await expect(logtailLogForwarder(token, ingestionUrl, listener)(Date.now() + 100)).rejects.toThrow(
+      'undelivered records',
     );
-    expect(listener.logsQueue.length).toBe(3);
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(0);
+    expect(listener.logsQueue).toEqual([log, log, log]);
+  });
+
+  test('forwarder retries failed records before newer records', async () => {
+    const later = { ...log, record: 'later' };
+    const listener = { logsQueue: [log] };
+    fetchMock.mockResponseOnce(() => {
+      listener.logsQueue.push(later);
+      return Promise.resolve({ status: 500, body: 'bad' });
+    });
+    fetchMock.mockResponseOnce('ok', { status: 200 });
+
+    await logtailLogForwarder(token, ingestionUrl, listener)();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String((fetchMock.mock.calls[1]?.[1] as RequestInit | undefined)?.body)) as unknown).toEqual([
+      { dt: log.time.toISOString(), message: log.record },
+      { dt: later.time.toISOString(), message: later.record },
+    ]);
+    expect(listener.logsQueue).toEqual([]);
+  });
+
+  test('forwarder drains records received while a successful send is in flight', async () => {
+    const later = { ...log, record: 'terminal summary' };
+    const listener = { logsQueue: [log] };
+    fetchMock.mockResponseOnce(() => {
+      listener.logsQueue.push(later);
+      return Promise.resolve({ status: 200, body: 'ok' });
+    });
+    fetchMock.mockResponseOnce('ok', { status: 200 });
+
+    await logtailLogForwarder(token, ingestionUrl, listener)();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String((fetchMock.mock.calls[1]?.[1] as RequestInit | undefined)?.body)) as unknown).toEqual([
+      { dt: later.time.toISOString(), message: later.record },
+    ]);
+    expect(listener.logsQueue).toEqual([]);
+  });
+
+  test('aborts a stalled request at the lifecycle deadline and retains its records', async () => {
+    let abortedRequests = 0;
+    fetchMock.mockResponse(
+      (request: Request) =>
+        new Promise((_resolve, reject) => {
+          request.signal?.addEventListener('abort', () => {
+            abortedRequests++;
+            reject(new Error('request aborted'));
+          });
+        }),
+    );
+    const listener = { logsQueue: [log] };
+
+    await expect(logtailLogForwarder(token, ingestionUrl, listener)(Date.now() + 100)).rejects.toThrow(
+      'undelivered records',
+    );
+    expect(abortedRequests).toBe(1);
+    expect(listener.logsQueue).toEqual([log]);
   });
 });
 

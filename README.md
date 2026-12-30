@@ -1,4 +1,5 @@
 # logtail-lambda-extension
+
 [![Test logtail-lambda-extension](https://github.com/stockstory/logtail-lambda-extension/actions/workflows/test.yml/badge.svg)](https://github.com/stockstory/logtail-lambda-extension/actions/workflows/test.yml)
 
 [AWS Lambda Extension](https://docs.aws.amazon.com/lambda/latest/dg/lambda-extensions.html) that uses the [Lambda Telemetry API](https://docs.aws.amazon.com/lambda/latest/dg/telemetry-api-reference.html) to forward logs to a [Logtail HTTP API source](https://docs.logtail.com/integrations/rest-api).
@@ -21,6 +22,10 @@ $ aws lambda publish-layer-version \
 
 Once deployed set the `LOGTAIL_TOKEN` environment variable on your Lambda to your HTTP API source from Logtail, and [add the layer](https://docs.aws.amazon.com/lambda/latest/dg/invocation-layers.html) to your Lambda function.
 On next invocation your Lambda logs should start appearing in your Logtail console.
+
+## Delivery behavior
+
+Logs are forwarded during each invocation. The extension waits for matching runtime-completion telemetry and drains received logs before signaling completion to Lambda. During shutdown, it keeps the receiver open for late deliveries until AWS's deadline. Failed sends are retried; deadline exhaustion is reported with the undelivered record count. Retries can duplicate records when an acknowledgement is lost, and AWS hard termination or an unavailable ingestion endpoint can still prevent delivery.
 
 ## Environment Variables
 
