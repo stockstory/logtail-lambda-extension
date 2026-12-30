@@ -25,7 +25,7 @@ describe('test parseEnvironment`', () => {
         NODE_ENV: 'production',
         RECEIVER_ADDRESS: 'sandbox',
         RECEIVER_PORT: 4243,
-        TIMEOUT_MS: 1000,
+        TIMEOUT_MS: 100,
       },
     });
   });
