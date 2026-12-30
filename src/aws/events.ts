@@ -22,7 +22,9 @@ export type FunctionLogEvent = z.infer<typeof functionLogEventSchema>;
 export const functionLogEventSchema = z.object({
   type: z.literal('function'),
   time: z.preprocess((value) => (typeof value === 'string' ? new Date(value) : undefined), z.date()), // "2022-10-12T00:03:50.000Z"
-  record: z.string(), // "[INFO] Hello world, I am a function!"
+  record: z
+    .union([z.string(), z.record(z.unknown())])
+    .transform((record) => (typeof record === 'string' ? record : JSON.stringify(record))),
 });
 
 export const runtimeDoneEventSchema = z.object({
@@ -40,6 +42,4 @@ const otherPlatformEventSchema = z.object({
   record: z.unknown(),
 });
 
-export const telemetryEventsSchema = z.array(
-  z.union([functionLogEventSchema, runtimeDoneEventSchema, otherPlatformEventSchema]),
-);
+export const telemetryEventSchema = z.union([functionLogEventSchema, runtimeDoneEventSchema, otherPlatformEventSchema]);

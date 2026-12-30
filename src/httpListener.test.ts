@@ -32,6 +32,7 @@ describe('test http logs listener', () => {
 
   afterEach(() => {
     listener.logsQueue.splice(0);
+    listener.completedRequestIds.clear();
   });
 
   test('http server should receive logs', async () => {
@@ -78,6 +79,32 @@ describe('test http logs listener', () => {
     expect(response.status).toBe(200);
     expect(listener.logsQueue.map((x) => x.record)).toEqual(['final summary']);
     expect(listener.completedRequestIds.delete('test')).toBe(true);
+  });
+
+  test('does not discard valid logs or runtimeDone because of an invalid sibling', async () => {
+    const response = await fetch('http://localhost:9324', {
+      method: 'POST',
+      body: JSON.stringify([
+        { type: 'function', time: '2026-12-29T16:16:06Z', record: 42 },
+        { type: 'platform.runtimeDone', time: '2026-12-29T16:16:06Z', record: { requestId: 'mixed' } },
+        { type: 'function', time: '2026-12-29T16:16:06Z', record: 'valid summary' },
+      ]),
+    });
+
+    expect(response.status).toBe(200);
+    expect(listener.logsQueue.map((entry) => entry.record)).toEqual(['valid summary']);
+    expect(listener.completedRequestIds.has('mixed')).toBe(true);
+  });
+
+  test('normalizes JSON LogFormat function records for forwarding', async () => {
+    const record = { level: 'INFO', message: 'structured summary', details: { completed: 420 } };
+    const response = await fetch('http://localhost:9324', {
+      method: 'POST',
+      body: JSON.stringify([{ type: 'function', time: '2026-12-29T16:16:06Z', record }]),
+    });
+
+    expect(response.status).toBe(200);
+    expect(listener.logsQueue.map((entry) => entry.record)).toEqual([JSON.stringify(record)]);
   });
 
   test('returns 400 for invalid JSON without terminating the receiver', async () => {

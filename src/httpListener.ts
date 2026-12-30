@@ -1,7 +1,10 @@
 import http from 'http';
 import EventEmitter from 'events';
-import { FunctionLogEvent, RuntimeDoneEvent, telemetryEventsSchema } from '~/aws/events';
+import { FunctionLogEvent, RuntimeDoneEvent, telemetryEventSchema } from '~/aws/events';
 import { taskEither as TE } from 'fp-ts';
+import { z } from 'zod';
+
+const telemetryBatchSchema = z.array(z.unknown());
 
 export interface TelemetryHttpListener {
   logsQueue: FunctionLogEvent[];
@@ -64,15 +67,28 @@ export const startTelemetryHttpListener = (
           request.on('error', () => response.destroy());
           request.on('end', () => {
             try {
-              const parsed = telemetryEventsSchema.safeParse(JSON.parse(body) as unknown);
+              const parsed = telemetryBatchSchema.safeParse(JSON.parse(body) as unknown);
               if (!parsed.success) {
                 response.writeHead(400).end();
                 console.error(`[${EXTENSION_NAME}] Invalid telemetry payload`);
                 return;
               }
+              // Decode entries independently: an invalid log must not hide runtimeDone or valid siblings.
+              const validEvents = parsed.data.flatMap((entry) => {
+                const result = telemetryEventSchema.safeParse(entry);
+                return result.success ? [result.data] : [];
+              });
+              const invalidCount = parsed.data.length - validEvents.length;
+              if (invalidCount > 0) {
+                console.warn(`[${EXTENSION_NAME}] Rejected ${invalidCount} invalid telemetry records`);
+                if (validEvents.length === 0) {
+                  response.writeHead(400).end();
+                  return;
+                }
+              }
               // Queue the entire delivery before making runtimeDone visible to the event loop.
-              logsQueue.push(...parsed.data.filter((event): event is FunctionLogEvent => event.type === 'function'));
-              for (const event of parsed.data.filter(
+              logsQueue.push(...validEvents.filter((event): event is FunctionLogEvent => event.type === 'function'));
+              for (const event of validEvents.filter(
                 (event): event is RuntimeDoneEvent => event.type === 'platform.runtimeDone',
               )) {
                 completedRequestIds.add(event.record.requestId);

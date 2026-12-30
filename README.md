@@ -27,6 +27,8 @@ On next invocation your Lambda logs should start appearing in your Logtail conso
 
 Logs are forwarded during each invocation while runtime-completion telemetry is monitored independently. After matching completion, in-flight sends and the final drain share a one-second budget, bounded by the invocation deadline. Delivery failures and missing completion telemetry warn and allow the next invocation; unsent records stay queued for that invocation. Permanent HTTP errors are not retried within the invocation; timeouts, HTTP 408/429 and server errors can retry within the budget. During shutdown, the receiver stays open for late deliveries until AWS's deadline. Retries can duplicate records when an acknowledgement is lost, and AWS hard termination or an unavailable ingestion endpoint can still prevent delivery.
 
+String and JSON-object function records are accepted. Invalid entries are reported without discarding valid logs or completion signals in the same delivery.
+
 ## Environment Variables
 
 | Variable                                 | Description                                             | Default                              |
